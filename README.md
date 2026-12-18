@@ -1,66 +1,97 @@
-# Vayu — Indian air quality tracking & forecasting
+# Vayu — Indian air-quality forecasting
 
-A free, **non-commercial public-interest** service that shows current air quality across
-India and forecasts it 24 hours ahead, built on the full CPCB monitoring archive.
+[![tests](https://github.com/Pranaw108/vayu-aqi/actions/workflows/tests.yml/badge.svg)](https://github.com/Pranaw108/vayu-aqi/actions/workflows/tests.yml)
+![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
+![LightGBM](https://img.shields.io/badge/LightGBM-forecast-2E8B57)
+![DuckDB](https://img.shields.io/badge/DuckDB-query%20layer-FFC107)
 
-Full engineering plan: [Vayu Build Handbook](https://claude.ai/artifact/Kwm17iCNts9Mop73TZq8Qd)
+A non-commercial, public-interest project that turns the full CPCB monitoring archive
+(**71.9 million readings, 546 stations, 2009–2024**) into an AQI engine and a PM2.5 forecast
+for Delhi. It is built around one question: *does the forecast beat simply repeating the
+current reading?*
+
+## Results
+
+Delhi, 43 stations, tested on October–December 2024. Rolling-origin backtest: three folds of
+30 days, each trained only on data before it. Baseline is **persistence** ("tomorrow will be
+like now").
+
+| Horizon | Model error (MAE) | Persistence error | Skill vs persistence | Episode hours (≥120 µg/m³) | Episode-onset recall / precision | 80% band covers |
+|---|---:|---:|---:|---:|---:|---:|
+| **+6 hours** | 41.4 µg/m³ | 63.7 µg/m³ | **+35.0%** | +31.9% | 66.5% / 73.5% | 75.9% |
+| **+24 hours** | 49.1 µg/m³ | 56.7 µg/m³ | **+13.3%** | +15.7% | 42.6% / 52.4% | 75.4% |
+
+Persistence can never call an onset, so its recall is 0% by construction. Full reports:
+[+6h](reports/model_pm2_5_h6_no_fires_h6.md) and [+24h](reports/model_pm2_5_h24_no_fires.md).
+
+The AQI engine follows the CPCB sub-index rules and matches the published city AQI at
+**r = 0.940** ([report](reports/aqi_validation.md)).
+
+### What these results do not show
+
+- **Delhi only, one season.** Nothing here was tested on other cities, or on summer and monsoon.
+- **The 24-hour forecast is modest.** It is weakest when the air is calm now (+7.9% skill) and
+  catches fewer than half of episode onsets.
+- **The 80% prediction band covers about 75–76%**, a little under its target.
+- **No live service yet.** Everything runs offline against the archive.
+- **Fire data did not help.** NASA FIRMS fire features were built and tested, then dropped:
+  once the calendar and yesterday's PM2.5 are accounted for, the fire signal adds nothing
+  measurable ([diagnosis](reports/fire_diagnosis.md)).
+
+### Mistakes caught along the way
+
+The first backtest showed only +8.9% skill. The cause was that forecast weather was present on
+just 1.7% of rows, because the feature table had been built against a test file. `features.py`
+now measures weather coverage and warns below 50%. Several later conclusions were also
+retracted in the commit history once a fairer comparison showed they were selection bias.
 
 ## Status
 
 | Phase | Module | State |
 |---|---|---|
-| 1 · Data foundation | DF-01 normalise station CSVs | done |
-| 1 · Data foundation | DF-02 station registry | done |
-| 2 · AQI engine | AQ-01 CPCB sub-indices | done · 57 tests pass |
-| 2 · AQI engine | AQ-02 cross-check vs labelled cities | done · r=0.940 |
-| 1 · Data foundation | DF-03 hourly table + DuckDB query layer | done · 15 tests pass |
-| 3 · Model | MD-01 feature engineering | next |
-| 3 · Model | MD-02..MD-04 baselines, LightGBM, backtest | done · fails criteria, see below |
-| 3 · Model | Fire features from NASA FIRMS | built · needs a free MAP_KEY |
-| 3 · Model | Static location features | planned, see below |
-| 4 · Live + API + UI | LI, AP, FE, DP | not started |
+| 1 · Data foundation | Normalise 546 station CSVs, station registry, hourly table, DuckDB query layer | done |
+| 2 · AQI engine | CPCB sub-indices, cross-check against published city AQI | done · r=0.940 |
+| 3 · Model | Features, baselines, LightGBM, rolling-origin backtest at +6h and +24h | done |
+| 3 · Model | Weather-sensor checks (bad sensors quarantined); NASA FIRMS fire features | done · fire features dropped |
+| 3 · Model | Static location features (roads, industry, population) | planned, see below |
+| 4 · Live + serving | Shared source interface and OpenAQ client | started |
+| 4 · Live + serving | HTTP endpoints, frontend, deployment | not started |
+
+173 test functions run in CI on every push. Tests that need the multi-GB archive skip themselves
+there; the rules (AQI formula, leakage guards, sensor verdicts) always run.
 
 ## Layout
 
 ```
-pipeline/       offline data prep and model training -- never deployed
-api/            FastAPI service + model, deployed to Hugging Face Spaces
-web/            React frontend, deployed to Cloudflare Pages
-data/           gitignored; raw archive and curated Parquet
+pipeline/       data prep, features, training, data-quality checks (offline)
+api/            data access (Store), AQI engine, forecast rules, live source clients
 reports/        generated markdown reports, committed on purpose
+tests/          pytest suite, run in CI
+run.py          task runner (works on Windows, unlike a Makefile)
+data/           gitignored; raw archive and curated Parquet
 ```
 
 ## Getting started
 
 ```bash
 pip install -r requirements.txt
+python run.py                 # list the tasks
 
 # Point at the raw archive once, so you can skip --raw-root afterwards
-export VAYU_RAW_ROOT="D:/Development/Dataset/air quality dataset/India datasets"
+export VAYU_RAW_ROOT="/path/to/India datasets"
 
 python pipeline/registry.py                 # ~1 second
 python pipeline/normalise.py --sample 5     # quick check, ~20 seconds
 python pipeline/normalise.py                # full run, ~10 minutes
 python pipeline/build_hourly.py             # hourly table, ~95 seconds
 python pipeline/fetch_weather.py            # ERA5 weather, free, ~2 hours
-python pipeline/features.py --horizon 24    # feature table
-python pipeline/train.py --horizon 24       # backtest + model
+python pipeline/features.py --horizon 6     # feature table
+python pipeline/train.py --horizon 6        # backtest + model, ~47 minutes
 python pipeline/validate_aqi.py             # AQI cross-check
-pytest tests/ -q                            # 138 tests
-
-# Fire features need a free key from
-# https://firms.modaps.eosdis.nasa.gov/api/map_key/
-export FIRMS_MAP_KEY="your-key"
+pytest tests/ -q
 ```
 
-### Model status, stated plainly
-
-The first backtest **does not meet its acceptance criteria**: +8.9% skill against persistence
-where >=20% was the target, −2.5% on high-pollution episodes (worse than doing nothing), and an
-80% prediction band that covers only 74.6%. Root cause: forecast weather was present on 1.7% of
-rows because the feature table had been built against a test file. `features.py` now measures
-weather coverage and warns below 50%. Do not publish forecasts from this model.
-```
+Each script writes a markdown report to `reports/`. Read those rather than re-running.
 
 ### Reading the data
 
@@ -79,8 +110,6 @@ store.cities()                  # (rollup, note) — note says what was excluded
 
 AQI is never computed in SQL. The store pulls the readings a station needs and
 hands them to `api/aqi.py`, so the CPCB rules have one implementation.
-
-Both scripts write a markdown report to `reports/`. Read those rather than re-running.
 
 ## Datasets
 
@@ -107,11 +136,10 @@ Continuous Ambient Air Quality Monitoring Station network. Official access point
 - [Real time AQI on data.gov.in](https://www.data.gov.in/resource/real-time-air-quality-index-various-locations) — free API key, current readings only, no history
 - [OpenAQ](https://openaq.org/) — mirrors Indian CPCB data with a documented API
 
-> **Provenance gap, needs Pranaw to confirm.** The local archive arrived without any source,
-> licence or README file, and its 2009 start predates the CCR portal's usual coverage. It is
-> therefore very likely a compiled redistribution rather than a direct CCR export. If you know
-> where it was downloaded from, record it here — a dataset nobody can trace is a dataset nobody
-> else can reuse.
+> **Provenance gap.** The archive used here arrived without any source, licence or README
+> file, and its 2009 start predates the CCR portal's usual coverage. It is therefore very likely
+> a compiled redistribution rather than a direct CCR export. If you know where it came from,
+> please open an issue: a dataset nobody can trace is a dataset nobody else can reuse.
 >
 > `stations.csv` also carries `elevation_m`, `topo_complexity`, `coastal_proximity` and
 > `valley_factor`, which are **not** CPCB fields. Someone derived them. How, is unrecorded.
@@ -138,24 +166,18 @@ Measured, not assumed — see `reports/` for the full numbers.
 | Wrong CO unit | Ahmedabad's median CO is 17.12 against ~0.89 everywhere else | That city excluded from the cross-check |
 
 
-**Two open items that are not yet fixed:**
+**What was done about the suspect stations**
 
-- **KA06 "Bengaluru East City Corporation" looks faulty** and currently ranks first nationally
-  in `store.cities()`. Its lifetime mean PM2.5 is 118 and its December mean 215 — far above what
-  Bengaluru actually experiences — and its lifetime maximum is exactly 1000.0, which looks like a
-  sensor ceiling rather than a reading. Not excluded yet: one suspect station is not proof, and
-  silently dropping a station is worse than showing it. Needs a station-level plausibility check
-  against regional peers **before any ranking is published**.
-- **Seven stations' own weather sensors disagree with ERA5**, found by correlating each station's
-  thermometer against independent reanalysis (`reports/weather_summary.md`). Median correlation is
-  0.782, but UP14, WB09, AP08, WB12, UP09, BR08 and DL38 fall below 0.7. Checked individually, the
-  cause is the sensors rather than the coordinates: UP09 reports a maximum of 60 °C (India's record
-  is about 51) and sits 6.1 °C above reanalysis; BR08 tracks the daily cycle but its multi-year
-  spread is far too flat for Bihar's seasons. AP08 is separately mislabelled — an Andhra station
-  whose `city` reads "UPPCB", the *Uttar Pradesh* board. The grid join is therefore sound, but
-  those stations' own `at`/`rh` columns should not be trusted as model inputs.
-- **The terrain features in `stations.csv` are unexplained.** Until someone can say how they were
-  derived, treat them as untrusted inputs to any model.
+- **KA06 "Bengaluru East City Corporation"** (mean PM2.5 118, lifetime maximum exactly 1000.0)
+  was first found by hand, after it ranked worst in India in a city table. An automated
+  outlier check now flags such stations by their distance from their own state's median
+  ([`reports/data_quality.md`](reports/data_quality.md)). It is flagged rather than silently
+  dropped: one suspect station is not proof.
+- **Seven stations' weather sensors disagreed with ERA5** (UP14, WB09, AP08, WB12, UP09, BR08,
+  DL38). Sensors are now judged on three tests rather than correlation alone, and proven-bad
+  ones are quarantined ([`reports/weather_summary.md`](reports/weather_summary.md)).
+- **The terrain features in `stations.csv` are unexplained.** Someone derived them and how is
+  unrecorded, so treat them as untrusted inputs to any model.
 
 ### Live sources (used at runtime, not for training)
 
@@ -193,8 +215,8 @@ Static, so they cost one lookup per station and never need refreshing. They woul
 model something to work with for KA06 and similar suspect stations — a station reading far above
 its city average may simply be roadside.
 
-Not yet built. It is the right step after fire data, because fires explain *when* pollution
-spikes regionally while these explain *why one station differs from its neighbour*.
+Not yet built. Fire data did not help, so this is the next modelling step: it explains
+*why one station differs from its neighbour*, which no current feature can.
 
 ## Non-negotiables
 
